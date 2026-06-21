@@ -1,0 +1,1224 @@
+head	1.7;
+access;
+symbols;
+locks
+	praveen:1.7; strict;
+comment	@// @;
+
+
+1.7
+date	2026.06.21.08.29.45;	author praveen;	state Exp;
+branches;
+next	1.6;
+
+1.6
+date	2026.06.19.14.23.43;	author praveen;	state Exp;
+branches;
+next	1.5;
+
+1.5
+date	2026.06.09.19.55.04;	author praveen;	state Exp;
+branches;
+next	1.4;
+
+1.4
+date	2026.06.09.18.58.27;	author praveen;	state Exp;
+branches;
+next	1.3;
+
+1.3
+date	2026.06.09.18.46.35;	author praveen;	state Exp;
+branches;
+next	1.2;
+
+1.2
+date	2026.06.05.22.26.09;	author praveen;	state Exp;
+branches;
+next	1.1;
+
+1.1
+date	2026.06.03.21.44.15;	author praveen;	state Exp;
+branches;
+next	;
+
+
+desc
+@Initial base version.
+@
+
+
+1.7
+log
+@Added build information for MacOS and example use cases
+@
+text
+@/*
+ * File: htmlTableParser.cxx
+ * Author: praveen
+ * Created: 2026-06-04 01:11:03
+ * Copyright (c) 2026 praveen (praveen.prasad@@live.in), Bengaluru, India.
+ *
+ * $Log: htmlTableParser.cxx,v $
+ * Revision 1.6  2026/06/19 14:23:43  praveen
+ * Added information that was used to build on MacOS platform when openssl libs were installed using homebrew.
+ *
+ * Revision 1.5  2026/06/09 19:55:04  praveen
+ * Added support for the location printing for the received character
+ *
+ * Revision 1.4  2026/06/09 18:58:27  praveen
+ * Added code to parse multiple tables on a page
+ *
+ * Revision 1.3  2026/06/09 18:46:35  praveen
+ * Prints the data character each rows.
+ *
+ * Revision 1.2  2026/06/05 22:26:09  praveen
+ * Added methds to connect the server over TLS too.
+ *
+ * Revision 1.1  2026/06/03 21:44:15  praveen
+ * Initial revision
+ *
+ */
+/* INFO: To build use following
+**  c++ htmlTableParser.cxx \
+**  -I$(brew --prefix openssl@@3)/include \
+**  -L$(brew --prefix openssl@@3)/lib \
+**  -Wl,-rpath,$(brew --prefix openssl@@3)/lib \
+**  -lssl -lcrypto -o https_client
+
+
+**  c++ htmlTableParser.cxx \
+**  -I$(brew --prefix openssl@@3)/include \
+**  -L$(brew --prefix openssl@@3)/lib \
+**  -I$(brew --prefix ncurses)/include \
+**  -L$(brew --prefix ncurses)/lib \
+**  -Wl,-rpath,$(brew --prefix openssl@@3)/lib, $(brew --prefix ncurses)/lib \
+**  -lssl -lcrypto -o https_client
+**
+**
+**  Example usage:
+**  1) ./https_client https://docs.google.com/document/d/e/2PACX-1vTMOmshQe8YvaRXi6gEPKKlsC6UpFJSMAk4mQjLm_u1gmHdVVTaeh7nBNFBRlui0sTZ-snGwZM4DBCT/pub
+**
+**  2) ./https_client https://docs.google.com/document/d/e/2PACX-1vSvM5gDlNvt7npYHhp_XfsJvuntUhq184By5xO_pA4b_gCWeXb6dM6ZxwN8rE6S4ghUsCj2VKR21oEP/pub
+**
+**
+*/
+
+#include <iostream>
+#include <string>
+#include <cstring>
+#include <vector>
+#include <algorithm>
+#include <regex>
+#include <iomanip>
+#include <netdb.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
+#include <cerrno>
+
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+
+struct UrlParts {
+  std::string scheme;
+  std::string host;
+  std::string port; // as string, e.g. "80" or "443"
+  std::string path;
+};
+
+UrlParts parse_url(const std::string &raw) {
+  std::string url = raw;
+  UrlParts p;
+  p.port = "";
+  p.path = "/";
+
+  auto pos = url.find("://");
+  if (pos != std::string::npos) {
+    p.scheme = url.substr(0, pos);
+    url = url.substr(pos + 3);
+  } else {
+    p.scheme = "http";
+  }
+
+  pos = url.find('/');
+  std::string hostport;
+  if (pos != std::string::npos) {
+    hostport = url.substr(0, pos);
+    p.path = url.substr(pos);
+    if (p.path.empty())
+      p.path = "/";
+  } else {
+    hostport = url;
+    p.path = "/";
+  }
+
+  if (!hostport.empty() && hostport.front() == '[') {
+    auto endBracket = hostport.find(']');
+    if (endBracket == std::string::npos)
+      throw std::runtime_error("Invalid IPv6 host format");
+    p.host = hostport.substr(1, endBracket - 1);
+    if (endBracket + 1 < hostport.size() && hostport[endBracket + 1] == ':')
+      p.port = hostport.substr(endBracket + 2);
+  } else {
+    auto colon = hostport.find(':');
+    if (colon != std::string::npos) {
+      p.host = hostport.substr(0, colon);
+      p.port = hostport.substr(colon + 1);
+    } else {
+      p.host = hostport;
+    }
+  }
+
+  if (p.port.empty()) {
+    if (p.scheme == "https")
+      p.port = "443";
+    else
+      p.port = "80";
+  }
+
+  std::transform(p.scheme.begin(), p.scheme.end(), p.scheme.begin(), ::tolower);
+  if (p.host.empty())
+    throw std::runtime_error("Empty host in URL");
+  return p;
+}
+
+// Moves the console cursor to the specified (x, y) coordinates
+void gotoxy(int x, int y) {
+  // Using ANSI escape codes (supported by most modern terminals, including Windows 10+)
+  std::cout << "\033[" << y << ";" << x << "H";
+}
+
+void printAt(int x, int y, const std::string &utf8Text = " ") {
+  std::cout << "\033[" << y << ";" << x << "H"
+            << utf8Text
+            << std::flush;
+}
+
+std::string
+trim(const std::string &value) {
+  const auto begin = value.find_first_not_of(" \t\r\n");
+  if (begin == std::string::npos)
+    return "";
+
+  const auto end = value.find_last_not_of(" \t\r\n");
+  return value.substr(begin, end - begin + 1);
+}
+
+std::vector<std::vector<std::string>>
+parseTableRows(const std::string &tableHtml) {
+  std::regex rowRe(R"(<tr[^>]*>([\s\S]*?)</tr>)",
+                   std::regex::icase);
+
+  std::regex cellRe(R"(<t[dh][^>]*>([\s\S]*?)</t[dh]>)",
+                    std::regex::icase);
+
+  std::vector<std::vector<std::string>> rows;
+  auto rowBegin =
+    std::sregex_iterator(tableHtml.begin(), tableHtml.end(), rowRe);
+  auto rowEnd = std::sregex_iterator();
+
+  for (auto rowIt = rowBegin;
+       rowIt != rowEnd;
+       ++rowIt) {
+    std::vector<std::string> row;
+    std::string rowHtml = (*rowIt)[1];
+    auto cellBegin = std::sregex_iterator(rowHtml.begin(), rowHtml.end(), cellRe);
+
+    for (auto cellIt = cellBegin;
+         cellIt != std::sregex_iterator();
+         ++cellIt) {
+      std::string cell = (*cellIt)[1];
+      cell = std::regex_replace(cell, std::regex(R"(<[^>]+>)"), "");
+      row.push_back(trim(cell));
+    }
+
+    if (!row.empty())
+      rows.push_back(std::move(row));
+  }
+
+  return rows;
+}
+
+std::vector<std::vector<std::string>>
+removeHeader(const std::vector<std::vector<std::string>> &rows) {
+  if (rows.size() <= 1)
+    return {};
+
+  return std::vector<std::vector<std::string>>(rows.begin() + 1, rows.end());
+}
+
+bool validate(const std::vector<std::string> &row) {
+  if (row.size() != 3)
+    return false;
+
+  return row[0] == "x-coordinate" &&
+         row[1] == "Character" &&
+         row[2] == "y-coordinate";
+}
+
+void printTable(const std::vector<std::vector<std::string>> &rows) {
+  struct Placement {
+    int x;
+    int y;
+    std::string value;
+  };
+
+  std::vector<Placement> placements;
+  int maxX = -1;
+  int maxY = -1;
+
+  for (const auto &row : rows) {
+    if (row.size() < 3)
+      continue;
+
+    int x = 0;
+    int y = 0;
+    try {
+      x = std::stoi(row[0]);
+      y = std::stoi(row[2]);
+    } catch (const std::exception &) {
+      continue;
+    }
+
+    if (x < 0 || y < 0)
+      continue;
+
+    std::string value = row[1].empty() ? " " : row[1];
+    placements.push_back({x, y, value});
+    maxX = std::max(maxX, x);
+    maxY = std::max(maxY, y);
+  }
+
+  if (placements.empty()) {
+    std::cout << '\n';
+    return;
+  }
+
+  std::vector<std::vector<std::string>> canvas(
+    static_cast<size_t>(maxY + 1),
+    std::vector<std::string>(static_cast<size_t>(maxX + 1), " "));
+
+  for (const auto &placement : placements)
+    canvas[static_cast<size_t>(placement.y)][static_cast<size_t>(placement.x)] = placement.value;
+
+  for (const auto &line : canvas) {
+    for (const auto &cell : line)
+      std::cout << cell;
+    std::cout << '\n';
+  }
+}
+
+std::vector<std::string> extractHtmlTables(const std::string &html) {
+  std::vector<std::string> tables;
+  size_t searchPos = 0;
+
+  while (true) {
+    size_t tableStart = html.find("<table", searchPos);
+    if (tableStart == std::string::npos)
+      break;
+
+    size_t tableEnd = html.find("</table>", tableStart);
+    if (tableEnd == std::string::npos)
+      break;
+
+    tableEnd += sizeof("</table>") - 1;
+    tables.emplace_back(html.substr(tableStart, tableEnd - tableStart));
+    searchPos = tableEnd;
+  }
+  return tables;
+}
+
+void init_openssl() {
+  SSL_load_error_strings();
+  OpenSSL_add_ssl_algorithms();
+}
+
+void cleanup_openssl() {
+  EVP_cleanup();
+}
+
+SSL_CTX *create_ssl_ctx() {
+  const SSL_METHOD *method = TLS_client_method();
+  SSL_CTX *ctx = SSL_CTX_new(method);
+  if (!ctx)
+    throw std::runtime_error("Unable to create SSL context");
+  SSL_CTX_set_default_verify_paths(ctx);
+  SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+  return ctx;
+}
+
+int tcp_connect(const std::string &host, const std::string &port) {
+  struct addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+
+  struct addrinfo *res = nullptr;
+  int rc = getaddrinfo(host.c_str(), port.c_str(), &hints, &res);
+  if (rc != 0) {
+    std::string err = "getaddrinfo: ";
+    err += gai_strerror(rc);
+    throw std::runtime_error(err);
+  }
+
+  int sockfd = -1;
+  for (struct addrinfo *rp = res; rp != nullptr; rp = rp->ai_next) {
+    sockfd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+    if (sockfd < 0)
+      continue;
+    if (connect(sockfd, rp->ai_addr, rp->ai_addrlen) == 0) {
+      freeaddrinfo(res);
+      return sockfd;
+    }
+    close(sockfd);
+    sockfd = -1;
+  }
+
+  freeaddrinfo(res);
+  throw std::runtime_error(std::string("connect: ") + strerror(errno));
+}
+
+ssize_t socket_send_all(int sockfd, const char *buf, size_t len) {
+  size_t sent = 0;
+  while (sent < len) {
+    ssize_t n = send(sockfd, buf + sent, len - sent, 0);
+    if (n <= 0)
+      return n;
+    sent += n;
+  }
+  return (ssize_t)sent;
+}
+
+int main(int argc, char *argv[]) {
+  if (argc != 2) {
+    std::cerr << "Usage: " << argv[0] << " <URL>\n";
+    return 1;
+  }
+  try {
+    UrlParts u = parse_url(argv[1]);
+    bool use_tls = (u.scheme == "https");
+
+    SSL_CTX *ctx = nullptr;
+    SSL *ssl = nullptr;
+    int sockfd = -1;
+
+    if (use_tls) {
+      init_openssl();
+      ctx = create_ssl_ctx();
+    }
+
+    sockfd = tcp_connect(u.host, u.port);
+
+    if (use_tls) {
+      ssl = SSL_new(ctx);
+      if (!ssl)
+        throw std::runtime_error("SSL_new failed");
+      SSL_set_tlsext_host_name(ssl, u.host.c_str()); // SNI
+      SSL_set_fd(ssl, sockfd);
+      if (SSL_connect(ssl) <= 0) {
+        long err = ERR_get_error();
+        std::string msg = "SSL_connect failed: ";
+        msg += ERR_error_string(err, nullptr);
+        throw std::runtime_error(msg);
+      }
+      long verify_res = SSL_get_verify_result(ssl);
+      if (verify_res != X509_V_OK) {
+        std::cerr << "Warning: certificate verification failed: "
+                  << X509_verify_cert_error_string(verify_res) << "\n";
+      }
+    }
+
+    std::string request = "GET " + u.path + " HTTP/1.1\r\n";
+    request += "Host: " + u.host + "\r\n";
+    request += "User-Agent: simple-cpp-client/1.0\r\n";
+    request += "Accept: */*\r\n";
+    request += "Connection: close\r\n\r\n";
+
+    if (use_tls) {
+      int written = SSL_write(ssl, request.c_str(), (int)request.size());
+      if (written <= 0)
+        throw std::runtime_error("SSL_write failed");
+    } else {
+      if (socket_send_all(sockfd, request.c_str(), request.size()) <= 0)
+        throw std::runtime_error("send failed");
+    }
+
+    // --- Collect response into a std::string (no printing) ---
+    std::string response;
+    response.reserve(16 * 1024); // optional: reserve some space
+
+    const size_t BUF_SIZE = 8192;
+    std::vector<char> tmp(BUF_SIZE);
+
+    if (use_tls) {
+      int n;
+      while ((n = SSL_read(ssl, tmp.data(), (int)tmp.size())) > 0) {
+        response.append(tmp.data(), static_cast<size_t>(n));
+      }
+      if (n < 0) {
+        int err = SSL_get_error(ssl, n);
+        if (err != SSL_ERROR_ZERO_RETURN)
+          throw std::runtime_error("SSL_read error");
+      }
+    } else {
+      ssize_t n;
+      while ((n = recv(sockfd, tmp.data(), tmp.size(), 0)) > 0) {
+        response.append(tmp.data(), static_cast<size_t>(n));
+      }
+      if (n < 0)
+        throw std::runtime_error(std::string("recv failed: ") + strerror(errno));
+    }
+
+    // Cleanup
+    if (ssl) {
+      SSL_shutdown(ssl);
+      SSL_free(ssl);
+    }
+    if (ctx) {
+      SSL_CTX_free(ctx);
+      cleanup_openssl();
+    }
+    if (sockfd >= 0)
+      close(sockfd);
+
+    // At this point the entire response is in `response` (std::string).
+    // We can pass on the `response` to our table parser functions to get coordinates.
+    auto tables = extractHtmlTables(response);
+    if (tables.empty()) {
+      std::cout << "No tables found.\n";
+      return 0;
+    }
+
+    for (size_t tableIndex = 0;
+         tableIndex < tables.size();
+         ++tableIndex) {
+      std::cout << "----- Table " << tableIndex + 1 << " -----\n";
+
+      auto rows = parseTableRows(tables[tableIndex]);
+      if (rows.empty()) {
+        std::cout << "Table has no rows.\n";
+        continue;
+      }
+
+      const auto &header = rows.front();
+      if (!validate(header)) {
+        std::cout << "Table is invalid.\n";
+        continue;
+      }
+
+      auto dataRows = removeHeader(rows);
+      printTable(dataRows);
+    }
+  } catch (const std::exception &ex) {
+    std::cerr << "Error: " << ex.what() << "\n";
+    return 1;
+  }
+  return 0;
+}
+@
+
+
+1.6
+log
+@Added information that was used to build on MacOS platform when openssl libs were installed using homebrew.
+@
+text
+@d8 3
+d42 8
+@
+
+
+1.5
+log
+@Added support for the location printing for the received character
+@
+text
+@d5 1
+a5 1
+ * Copyright (c) 2026 DATANEXT SYSTEMS PRIVATE LIMITED, Bengaluru, India.
+d8 3
+d24 6
+d31 10
+a40 1
+// http_client_store_response.cpp
+d65 4
+a68 4
+    std::string url = raw;
+    UrlParts p;
+    p.port = "";
+    p.path = "/";
+d70 7
+a76 7
+    auto pos = url.find("://");
+    if (pos != std::string::npos) {
+        p.scheme = url.substr(0, pos);
+        url = url.substr(pos + 3);
+    } else {
+        p.scheme = "http";
+    }
+d78 11
+a88 10
+    pos = url.find('/');
+    std::string hostport;
+    if (pos != std::string::npos) {
+        hostport = url.substr(0, pos);
+        p.path = url.substr(pos);
+        if (p.path.empty()) p.path = "/";
+    } else {
+        hostport = url;
+        p.path = "/";
+    }
+d90 12
+a101 6
+    if (!hostport.empty() && hostport.front() == '[') {
+        auto endBracket = hostport.find(']');
+        if (endBracket == std::string::npos) throw std::runtime_error("Invalid IPv6 host format");
+        p.host = hostport.substr(1, endBracket - 1);
+        if (endBracket + 1 < hostport.size() && hostport[endBracket + 1] == ':')
+            p.port = hostport.substr(endBracket + 2);
+d103 1
+a103 7
+        auto colon = hostport.find(':');
+        if (colon != std::string::npos) {
+            p.host = hostport.substr(0, colon);
+            p.port = hostport.substr(colon + 1);
+        } else {
+            p.host = hostport;
+        }
+d105 1
+d107 6
+a112 4
+    if (p.port.empty()) {
+        if (p.scheme == "https") p.port = "443";
+        else p.port = "80";
+    }
+d114 4
+a117 3
+    std::transform(p.scheme.begin(), p.scheme.end(), p.scheme.begin(), ::tolower);
+    if (p.host.empty()) throw std::runtime_error("Empty host in URL");
+    return p;
+d122 2
+a123 2
+    // Using ANSI escape codes (supported by most modern terminals, including Windows 10+)
+    std::cout << "\033[" << y << ";" << x << "H";
+d126 4
+a129 4
+void printAt(int x, int y, const std::string& utf8Text = " ") {
+    std::cout << "\033[" << y << ";" << x << "H"
+              << utf8Text
+              << std::flush;
+d133 4
+a136 4
+trim(const std::string& value) {
+    const auto begin = value.find_first_not_of(" \t\r\n");
+    if (begin == std::string::npos)
+        return "";
+d138 2
+a139 2
+    const auto end = value.find_last_not_of(" \t\r\n");
+    return value.substr(begin, end - begin + 1);
+d143 3
+a145 3
+parseTableRows(const std::string& tableHtml) {
+    std::regex rowRe(R"(<tr[^>]*>([\s\S]*?)</tr>)",
+                                     std::regex::icase);
+d147 2
+a148 2
+    std::regex cellRe(R"(<t[dh][^>]*>([\s\S]*?)</t[dh]>)",
+                                        std::regex::icase);
+d150 4
+a153 4
+    std::vector<std::vector<std::string>> rows;
+    auto rowBegin =
+             std::sregex_iterator(tableHtml.begin(), tableHtml.end(), rowRe);
+    auto rowEnd = std::sregex_iterator();
+d155 6
+a160 6
+    for (auto rowIt = rowBegin;
+             rowIt != rowEnd;
+             ++rowIt) {
+        std::vector<std::string> row;
+        std::string rowHtml = (*rowIt)[1];
+        auto cellBegin = std::sregex_iterator(rowHtml.begin(), rowHtml.end(), cellRe);
+d162 6
+a167 10
+        for (auto cellIt = cellBegin;
+                 cellIt != std::sregex_iterator();
+                 ++cellIt) {
+            std::string cell = (*cellIt)[1];
+            cell = std::regex_replace(cell, std::regex(R"(<[^>]+>)"), "");
+            row.push_back(trim(cell));
+        }
+
+        if (!row.empty())
+            rows.push_back(std::move(row));
+d170 5
+a174 1
+    return rows;
+d178 2
+a179 2
+removeHeader(const std::vector<std::vector<std::string>>& rows) {
+    if (rows.size() <= 1)
+d182 1
+a182 1
+    return std::vector<std::vector<std::string>>(rows.begin() + 1, rows.end());
+d185 1
+a185 1
+bool validate(const std::vector<std::string>& row) {
+d194 6
+a199 6
+void printTable(const std::vector<std::vector<std::string>>& rows) {
+    struct Placement {
+        int x;
+        int y;
+        std::string value;
+    };
+d201 3
+a203 3
+    std::vector<Placement> placements;
+    int maxX = -1;
+    int maxY = -1;
+d205 3
+a207 3
+    for (const auto& row : rows) {
+        if (row.size() < 3)
+            continue;
+d209 8
+a216 8
+        int x = 0;
+        int y = 0;
+        try {
+            x = std::stoi(row[0]);
+            y = std::stoi(row[2]);
+        } catch (const std::exception&) {
+            continue;
+        }
+d218 2
+a219 2
+        if (x < 0 || y < 0)
+            continue;
+d221 5
+a225 5
+        std::string value = row[1].empty() ? " " : row[1];
+        placements.push_back({x, y, value});
+        maxX = std::max(maxX, x);
+        maxY = std::max(maxY, y);
+    }
+d227 4
+a230 4
+    if (placements.empty()) {
+        std::cout << '\n';
+        return;
+    }
+d232 3
+a234 3
+    std::vector<std::vector<std::string>> canvas(
+        static_cast<size_t>(maxY + 1),
+        std::vector<std::string>(static_cast<size_t>(maxX + 1), " "));
+d236 2
+a237 2
+    for (const auto& placement : placements)
+        canvas[static_cast<size_t>(placement.y)][static_cast<size_t>(placement.x)] = placement.value;
+d239 5
+a243 5
+    for (const auto& line : canvas) {
+        for (const auto& cell : line)
+            std::cout << cell;
+        std::cout << '\n';
+    }
+d246 1
+a246 1
+std::vector<std::string> extractHtmlTables(const std::string& html) {
+d267 2
+a268 2
+    SSL_load_error_strings();
+    OpenSSL_add_ssl_algorithms();
+d272 1
+a272 1
+    EVP_cleanup();
+d275 8
+a282 7
+SSL_CTX* create_ssl_ctx() {
+    const SSL_METHOD *method = TLS_client_method();
+    SSL_CTX *ctx = SSL_CTX_new(method);
+    if (!ctx) throw std::runtime_error("Unable to create SSL context");
+    SSL_CTX_set_default_verify_paths(ctx);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+    return ctx;
+d286 3
+a288 3
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+d290 7
+a296 7
+    struct addrinfo *res = nullptr;
+    int rc = getaddrinfo(host.c_str(), port.c_str(), &hints, &res);
+    if (rc != 0) {
+        std::string err = "getaddrinfo: ";
+        err += gai_strerror(rc);
+        throw std::runtime_error(err);
+    }
+d298 8
+a305 10
+    int sockfd = -1;
+    for (struct addrinfo *rp = res; rp != nullptr; rp = rp->ai_next) {
+        sockfd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (sockfd < 0) continue;
+        if (connect(sockfd, rp->ai_addr, rp->ai_addrlen) == 0) {
+            freeaddrinfo(res);
+            return sockfd;
+        }
+        close(sockfd);
+        sockfd = -1;
+d307 3
+d311 2
+a312 2
+    freeaddrinfo(res);
+    throw std::runtime_error(std::string("connect: ") + strerror(errno));
+d316 8
+a323 7
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(sockfd, buf + sent, len - sent, 0);
+        if (n <= 0) return n;
+        sent += n;
+    }
+    return (ssize_t)sent;
+d326 1
+a326 2
+int
+main(int argc, char* argv[]) {
+d331 3
+a333 3
+      try {
+        UrlParts u = parse_url(argv[1]);
+        bool use_tls = (u.scheme == "https");
+d335 3
+a337 3
+        SSL_CTX *ctx = nullptr;
+        SSL *ssl = nullptr;
+        int sockfd = -1;
+d339 4
+a342 4
+        if (use_tls) {
+            init_openssl();
+            ctx = create_ssl_ctx();
+        }
+d344 1
+a344 1
+        sockfd = tcp_connect(u.host, u.port);
+d346 18
+a363 17
+        if (use_tls) {
+            ssl = SSL_new(ctx);
+            if (!ssl) throw std::runtime_error("SSL_new failed");
+            SSL_set_tlsext_host_name(ssl, u.host.c_str()); // SNI
+            SSL_set_fd(ssl, sockfd);
+            if (SSL_connect(ssl) <= 0) {
+                long err = ERR_get_error();
+                std::string msg = "SSL_connect failed: ";
+                msg += ERR_error_string(err, nullptr);
+                throw std::runtime_error(msg);
+            }
+            long verify_res = SSL_get_verify_result(ssl);
+            if (verify_res != X509_V_OK) {
+                std::cerr << "Warning: certificate verification failed: "
+                          << X509_verify_cert_error_string(verify_res) << "\n";
+            }
+        }
+d365 5
+a369 5
+        std::string request = "GET " + u.path + " HTTP/1.1\r\n";
+        request += "Host: " + u.host + "\r\n";
+        request += "User-Agent: simple-cpp-client/1.0\r\n";
+        request += "Accept: */*\r\n";
+        request += "Connection: close\r\n\r\n";
+d371 8
+a378 7
+        if (use_tls) {
+            int written = SSL_write(ssl, request.c_str(), (int)request.size());
+            if (written <= 0) throw std::runtime_error("SSL_write failed");
+        } else {
+            if (socket_send_all(sockfd, request.c_str(), request.size()) <= 0)
+                throw std::runtime_error("send failed");
+        }
+d380 3
+a382 3
+        // --- Collect response into a std::string (no printing) ---
+        std::string response;
+        response.reserve(16 * 1024); // optional: reserve some space
+d384 2
+a385 2
+        const size_t BUF_SIZE = 8192;
+        std::vector<char> tmp(BUF_SIZE);
+d387 18
+a404 16
+        if (use_tls) {
+            int n;
+            while ((n = SSL_read(ssl, tmp.data(), (int)tmp.size())) > 0) {
+                response.append(tmp.data(), static_cast<size_t>(n));
+            }
+            if (n < 0) {
+                int err = SSL_get_error(ssl, n);
+                if (err != SSL_ERROR_ZERO_RETURN) throw std::runtime_error("SSL_read error");
+            }
+        } else {
+            ssize_t n;
+            while ((n = recv(sockfd, tmp.data(), tmp.size(), 0)) > 0) {
+                response.append(tmp.data(), static_cast<size_t>(n));
+            }
+            if (n < 0) throw std::runtime_error(std::string("recv failed: ") + strerror(errno));
+        }
+d406 11
+a416 10
+        // Cleanup
+        if (ssl) {
+            SSL_shutdown(ssl);
+            SSL_free(ssl);
+        }
+        if (ctx) {
+            SSL_CTX_free(ctx);
+            cleanup_openssl();
+        }
+        if (sockfd >= 0) close(sockfd);
+d422 2
+a423 2
+        std::cout << "No tables found.\n";
+        return 0;
+d429 1
+a429 1
+        std::cout << "----- Table " << tableIndex + 1 << " -----\n";
+d431 5
+a435 5
+        auto rows = parseTableRows(tables[tableIndex]);
+        if (rows.empty()) {
+            std::cout << "Table has no rows.\n";
+            continue;
+        }
+d437 5
+a441 5
+        const auto& header = rows.front();
+        if (!validate(header)) {
+            std::cout << "Table is invalid.\n";
+            continue;
+        }
+d443 2
+a444 2
+        auto dataRows = removeHeader(rows);
+        printTable(dataRows);
+d451 1
+a451 1
+}@
+
+
+1.4
+log
+@Added code to parse multiple tables on a page
+@
+text
+@d8 3
+d172 10
+d183 10
+a192 6
+        for (size_t col = 0;
+                 col < row.size();
+                 ++col) {
+            if (col > 0)
+                std::cout << ' ';
+            std::cout << row[col];
+d194 11
+d206 15
+a220 1
+  }
+a299 80
+#include <ncurses.h> // ncursesw (wide char support)
+#include <wchar.h>
+#include <unistd.h>
+
+/*class ScreenBuffer {
+public:
+    ScreenBuffer(int cols, int rows)
+        : cols_(cols), rows_(rows), buf_(rows, std::wstring(cols, L' ')) {}
+
+    // Place a UTF-8 string at (x,y). x and y are 0-based column,row.
+    void printAt(int x, int y, const std::string &utf8) {
+        if (x < 0 || y < 0 || y >= rows_) return;
+        // Convert UTF-8 to wide string
+        std::mbstate_t state{};
+        const char *src = utf8.c_str();
+        size_t src_len = utf8.size();
+        std::vector<wchar_t> wtmp(src_len + 1);
+        size_t ret = mbsrtowcs(wtmp.data(), &src, src_len, &state);
+        if (ret == (size_t)-1) {
+            // conversion failed; ignore or replace with '?'
+            return;
+        }
+        std::wstring wstr(wtmp.data(), ret);
+
+        int cx = x;
+        for (wchar_t wc : wstr) {
+            if (cx >= cols_) break;
+            int w = wcwidth(wc);
+            if (w < 0) w = 1; // nonprintable -> treat as width 1
+            // If wide char would overflow, stop
+            if (cx + w > cols_) break;
+            // Place character; for wide chars we place the char and pad next cell with a placeholder (L' ')
+            buf_[y][cx] = wc;
+            // For multi-column characters, mark following cells with a special filler (here L'\0' to indicate continuation)
+            for (int k = 1; k < w; ++k) {
+                if (cx + k < cols_) buf_[y][cx + k] = L'\0';
+            }
+            cx += w;
+        }
+    }
+
+    // Draw the buffer to the terminal using ncurses
+    void flushToTerminal() {
+        for (int r = 0; r < rows_; ++r) {
+            move(r, 0);
+            int c = 0;
+            while (c < cols_) {
+                wchar_t wc = buf_[r][c];
+                if (wc == L'\0') {
+                    // continuation cell: print nothing (advance)
+                    addch(' ');
+                    ++c;
+                    continue;
+                }
+                // print wide char at current position
+                wchar_t out[2] = { wc, L'\0' };
+                // Use addwstr to print wide string
+                mvaddwstr(r, c, out);
+                int w = wcwidth(wc);
+                if (w < 1) w = 1;
+                c += w;
+            }
+        }
+        refresh();
+    }
+
+    // Clear buffer and terminal
+    void clearAll() {
+        for (auto &row : buf_) row.assign(cols_, L' ');
+        clear();
+    }
+
+    int cols() const { return cols_; }
+    int rows() const { return rows_; }
+
+private:
+    int cols_, rows_;
+    std::vector<std::wstring> buf_;
+};*/
+
+a376 3
+        // At this point the entire response is in `response` (std::string).
+        // We can pass on the `response` to our table parser functions to get coordinates.
+
+d388 2
+a389 6
+        // For demonstration only: print response size to stderr (optional)
+        //std::cerr << "Received " << response.size() << " bytes\n";
+
+        // Now use the response further.
+        // e.g., call some function: my_handler(std::move(response));
+
+@
+
+
+1.3
+log
+@Prints the data character each rows.
+@
+text
+@d8 3
+d441 4
+a444 5
+    auto rows = parseTableRows(tables.front());
+    if (rows.empty()) {
+        std::cout << "First table has no rows.\n";
+        return 0;
+    }
+d446 12
+a457 3
+    const auto& header = rows.front();
+    if (validate(header)) {
+    std::cout << "Table is valid.\n";
+d460 1
+a460 3
+  } else {
+    std::cout << "Table is invalid.\n";
+  }
+@
+
+
+1.2
+log
+@Added methds to connect the server over TLS too.
+@
+text
+@d8 3
+d91 6
+d103 5
+a107 4
+std::vector<std::string>
+removeHeader(const std::vector<std::string>& row) {
+  if (row.size() <= 3)
+    return {};
+d109 2
+a110 1
+  return std::vector<std::string>(row.begin() + 3, row.end());
+d113 4
+a116 3
+bool validate(const std::vector<std::string>& row) {
+  if (row.size() != 3)
+    return false;
+d118 2
+a119 4
+  return row[0] == "x-coordinate" &&
+         row[1] == "Character" &&
+         row[2] == "y-coordinate";
+}
+a120 8
+void printTable(const std::vector<std::string>& tables) {
+  std::regex rowRe(R"(<tr[^>]*>(.*?)</tr>)",
+                   std::regex::icase);
+
+  std::regex cellRe(R"(<t[dh][^>]*>(.*?)</t[dh]>)",
+                   std::regex::icase);
+
+  for (const auto& tableHtml : tables) {
+a121 2
+    std::vector<size_t> colWidths;
+
+d123 1
+a123 1
+         std::sregex_iterator(tableHtml.begin(), tableHtml.end(), rowRe);
+d127 5
+a131 5
+         rowIt != rowEnd;
+         ++rowIt) {
+      std::vector<std::string> row;
+      std::string rowHtml = (*rowIt)[1];
+      auto cellBegin = std::sregex_iterator(rowHtml.begin(), rowHtml.end(), cellRe);
+d133 7
+a139 4
+      for (auto cellIt = cellBegin;
+           cellIt != std::sregex_iterator();
+           ++cellIt) {
+        std::string cell = (*cellIt)[1];
+d141 2
+a142 11
+        // Remove any nested HTML tags
+        cell = std::regex_replace(cell, std::regex(R"(<[^>]+>)"), "");
+        row.push_back(cell);
+        size_t idx = row.size() - 1;
+        if (idx >= colWidths.size())
+          colWidths.push_back(cell.length());
+        else
+          colWidths[idx] = std::max(colWidths[idx], cell.length());
+      }
+
+      rows.push_back(std::move(row));
+d145 21
+d167 8
+a174 9
+      for (size_t col = 0;
+           col < colWidths.size();
+           ++col) {
+        std::string value;
+        if (col < row.size())
+          value = row[col];
+        std::cout << value; 
+      }
+    }
+d255 80
+d413 1
+a413 2
+        // You can pass `response` to other functions here.
+        // Example (commented): process_response(response);
+d427 1
+a427 1
+        std::cerr << "Received " << response.size() << " bytes\n";
+d429 1
+a429 1
+        // If you want to use the response further, do it here.
+d432 5
+a436 1
+  auto tables = extractHtmlTables(response);
+d438 13
+a450 3
+  for (size_t i = 0; i < tables.size(); ++i) {
+    std::cout << "Table " << i + 1 << ":\n";
+    std::cout << tables[i] << "\n\n";
+a451 2
+  // Table Parser
+  printTable(tables);
+d457 1
+a457 1
+}
+@
+
+
+1.1
+log
+@Initial revision
+@
+text
+@d7 4
+a10 1
+ * $Log$
+d13 1
+d15 2
+d18 1
+a18 1
+#include <string>
+d21 5
+d27 2
+a28 2
+#include <iostream>
+#include <string>
+d30 58
+d94 17
+a150 10
+    auto printSeparator = [&]() {
+      for (size_t width : colWidths) {
+        std::cout << "+"
+                  << std::string(width + 2, '-');
+      }
+      std::cout << "+\n";
+    };
+
+    printSeparator();
+
+d158 1
+a158 6
+
+        std::cout << "| "
+                  << std::left
+                  << std::setw(static_cast<int>(colWidths[col]))
+                  << value
+                  << " ";
+a159 2
+
+      std::cout << "|\n";
+a160 3
+
+    printSeparator();
+    std::cout << "\n";
+d184 57
+d242 8
+a249 9
+main() {
+  std::string response =
+      "<html>"
+      "<body>"
+      "<table><tr><td>A</td></tr></table>"
+      "<p>Some text</p>"
+      "<table border='1'><tr><td>B</td></tr></table>"
+      "</body>"
+      "</html>";
+d251 88
+d340 1
+d347 4
+@

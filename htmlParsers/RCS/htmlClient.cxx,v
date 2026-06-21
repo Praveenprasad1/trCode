@@ -1,0 +1,117 @@
+head	1.1;
+access;
+symbols;
+locks; strict;
+comment	@// @;
+
+
+1.1
+date	2026.06.04.17.20.36;	author praveen;	state Exp;
+branches;
+next	;
+
+
+desc
+@A simple client to connect with a given server via URL passed to it as a command line argument.
+@
+
+
+1.1
+log
+@Initial revision
+@
+text
+@/*
+ * File: htmlClient.cxx
+ * Author: praveen
+ * Created: 2026-06-04 22:38:01
+ * Copyright (c) 2026 DATANEXT SYSTEMS PRIVATE LIMITED, Bengaluru, India.
+ *
+ * $Log$
+ */
+
+#include <iostream>
+#include <string>
+#include <cstring>
+#include <netdb.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
+
+int main(int argc, char* argv[]) {
+    if (argc != 2) {
+        std::cerr << "Usage: " << argv[0] << " <URL>\n";
+        return 1;
+    }
+
+    std::string url = argv[1];
+    std::string host, path = "/";
+    int port = 80;
+
+    // Simple parsing: assume http://host[:port]/path
+    if (url.find("http://") == 0) {
+        url = url.substr(7);
+    }
+    size_t slashPos = url.find('/');
+    if (slashPos != std::string::npos) {
+        host = url.substr(0, slashPos);
+        path = url.substr(slashPos);
+    } else {
+        host = url;
+    }
+
+    size_t colonPos = host.find(':');
+    if (colonPos != std::string::npos) {
+        port = std::stoi(host.substr(colonPos + 1));
+        host = host.substr(0, colonPos);
+    }
+
+    // Resolve hostname
+    struct addrinfo hints{}, *res;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0) {
+        perror("getaddrinfo");
+        return 1;
+    }
+
+    int sockfd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (sockfd < 0) {
+        perror("socket");
+        freeaddrinfo(res);
+        return 1;
+    }
+
+    if (connect(sockfd, res->ai_addr, res->ai_addrlen) < 0) {
+        perror("connect");
+        close(sockfd);
+        freeaddrinfo(res);
+        return 1;
+    }
+    freeaddrinfo(res);
+
+    // Send HTTP GET request
+    std::string request = "GET " + path + " HTTP/1.0\r\nHost: " + host + "\r\n\r\n";
+    if (send(sockfd, request.c_str(), request.size(), 0) < 0) {
+        perror("send");
+        close(sockfd);
+        return 1;
+    }
+
+    // Receive response
+    char buffer[4096];
+    ssize_t bytes;
+    while ((bytes = recv(sockfd, buffer, sizeof(buffer) - 1, 0)) > 0) {
+        buffer[bytes] = '\0';
+        std::cout << buffer;
+    }
+
+    if (bytes < 0) {
+        perror("recv");
+    }
+
+    close(sockfd);
+    return 0;
+}
+@
